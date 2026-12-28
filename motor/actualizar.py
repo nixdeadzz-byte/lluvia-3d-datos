@@ -10,11 +10,15 @@ from scipy.ndimage import uniform_filter, gaussian_filter, map_coordinates
 D = os.path.abspath(sys.argv[1]); TMP = os.path.join(D, 'tmp'); os.makedirs(TMP, exist_ok=True)
 GOES = 'https://noaa-goes19.s3.amazonaws.com/'; ECM = 'https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/'
 NOW = pd.Timestamp.now('UTC').tz_localize(None); HOY = (NOW - pd.Timedelta(hours=5)).floor('D') + pd.Timedelta(hours=5); hl = Lock()
+ESP = 'https://storage.googleapis.com/ecmwf-open-data/'
 def log(*a): print(time.strftime('%H:%M:%S'), *a, flush=True)
 def get(u, rng=None, t=120, n=40):
     for q in range(n):
-        try: return urllib.request.urlopen(urllib.request.Request(u, headers={'Range': rng} if rng else {}), timeout=t).read()
+        # si el servidor de ECMWF se satura, se alterna con su copia oficial en Google Cloud
+        esp = q > 2 and q % 2 == 1 and u.startswith(ECM) and '?' not in u
+        try: return urllib.request.urlopen(urllib.request.Request(ESP + u[len(ECM):] if esp else u, headers={'Range': rng} if rng else {}), timeout=t).read()
         except (urllib.error.HTTPError, OSError) as e:
+            if esp: continue
             if getattr(e, 'code', 503) in (403, 404): raise
             time.sleep(min(6, 1 + .4 * q) + random.random())
     raise RuntimeError('sin respuesta: ' + u)
