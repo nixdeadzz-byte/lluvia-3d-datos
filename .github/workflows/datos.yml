@@ -1,5 +1,5 @@
 name: Datos de lluvia
-on: { workflow_dispatch: {}, push: { branches: [main], paths: ['motor/**', 'publicar.py', '.github/workflows/datos.yml'] }, schedule: [{ cron: '17 5,11,17,23 * * *' }] }
+on: { workflow_dispatch: {}, push: { branches: [main], paths: ['motor/**', 'publicar.py', '.github/workflows/datos.yml'] }, schedule: [{ cron: '41 2,9,14,21 * * *' }] }
 permissions: { contents: write }
 concurrency: { group: datos }
 jobs:
@@ -15,15 +15,13 @@ jobs:
         env: { EARTHDATA_USER: '${{ secrets.EARTHDATA_USER }}', EARTHDATA_PASS: '${{ secrets.EARTHDATA_PASS }}' }
         run: |
           mkdir d && cp motor/* d/
-          for p in actualizar capas capas_pron mundo; do
-            ok=
-            for i in 1 2 3 4; do
-              python d/$p.py d > sal.txt 2>&1 || true
-              if tail -1 sal.txt | grep -q LISTO; then tail -3 sal.txt; ok=1; break; fi
-              echo "$p fallo en el intento $i"; tail -15 sal.txt; sleep 60
-            done
-            [ -n "$ok" ] || exit 1
+          ok=
+          for i in 1 2 3 4; do
+            python d/todo.py "$PWD/d" > sal.txt 2>&1 || true
+            if grep -q "TODO LISTO" sal.txt; then grep RESUMEN sal.txt; ok=1; break; fi
+            echo "fallo el intento $i"; tail -15 sal.txt; sleep 60
           done
+          [ -n "$ok" ] || exit 1
       - name: Subir
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
