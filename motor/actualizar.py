@@ -43,6 +43,16 @@ def frame(t, r, h, d, f):
     return dict(t=t.isoformat() + 'Z', r=z64(rbyte(r)), h=z64((np.clip(np.round(h / .1), 0, 200) * MASK).astype('u1')), d=z64((np.round(d * 31) * 8 * MASK).astype('u1')), f=z64(f),
                 a=int((AC * (r >= 1))[PE].sum()), m=round(float(r[PE].max()), 1), p=[round(float(GX.ravel()[j]), 2), round(float(GY.ravel()[j]), 2)])
 
+# ajuste del pronostico al patron del satelite (cuantiles por zona: costa, sierra, selva) y mezcla de las primeras horas
+ZO = np.full((ny, nx), 2)
+for _j in range(ny):
+    _w = np.flatnonzero(TER[_j] > 1500)
+    if len(_w): ZO[_j, :_w[0]] = 0
+ZO[TER > 1500] = 1; OBS = {}
+def ajusta(r):
+    o = np.zeros_like(r, float)
+    for z, q in enumerate(K['aj']): g = ZO == z; o[g] = np.interp(r[g], q['m'], q['s']) * q['k']
+    return np.clip(o, .3 * r, 2.2 * r)  # sin borrar la lluvia debil ni inventar extremos
 # ---------------- satelite ----------------
 K = json.load(open(os.path.join(D, 'calib.json'))); LUT = unz(K['lut'], '<f4').reshape(K['shape']); ED = [np.array(e, float) for e in K['edges']]
 H = 35786023.; px, py = pyproj.Proj(proj='geos', h=H, lon_0=-75., sweep='x', a=6378137., b=6356752.31414)(GX, GY); px, py = px / H, py / H
@@ -89,6 +99,7 @@ def satellite():
     FW = [cv2.GaussianBlur(cv2.calcOpticalFlowFarneback(a, b, None, .5, 4, 25, 3, 7, 1.5, 0), (0, 0), 6) for a, b in zip(g8, g8[1:])]; FW.append(FW[-1]); rows = []
     for t, t2, F in zip(ts, ts[1:] + [ts[-1] + paso], FW):
         r, S = rain(PF[t]); h = np.nan_to_num(PF[t]['ht']) / 1e3; h = np.where(h * 1e3 > TER + 300, h, 0); d = np.where(h > 0, np.clip(1.15 - np.maximum(np.nan_to_num(S), 0) / 5, .15, 1), 0)
+        if t >= ts[-1] - pd.Timedelta(minutes=45): OBS.setdefault('L', []).append((r, h, d)); OBS['t'] = t
         q = frame(t, np.where(r < .1, 0, r), h, d, np.clip(np.round(cv2.resize(F, (33, 47), interpolation=cv2.INTER_AREA) * 8), -127, 127).astype('i1'))
         q['l'] = [[round((a - t) / (t2 - t), 3), round(x, 2), round(y, 2)] for a, x, y in FL if t <= a < t2]; rows.append(q)
     dump('nubes.json', rows); log('satelite', len(rows), 'imagenes', rows[0]['t'], rows[-1]['t'], 'destellos', sum(len(q['l']) for q in rows), 'max', max(q['m'] for q in rows)); return ts
@@ -128,14 +139,16 @@ def forecast():
         if t < min(NOW - pd.Timedelta(hours=11), HOY - pd.Timedelta(hours=3)): continue
         W.append(dict(t=t.isoformat() + 'Z', s=z64(np.stack([q8(F[(s, '10u')], 4, 2), q8(F[(s, '10v')], 4, 2)], -1)), a=z64(np.stack([q8(F[(s, 'u')], 1, 4), q8(F[(s, 'v')], 1, 4)], -1))))
     dump('viento.json', W); log('viento', len(W), W[0]['t'], W[-1]['t'], 'max m/s', round(max(float(np.hypot(F[(s, '10u')], F[(s, '10v')]).max()) for s in ws), 1), round(max(float(np.hypot(F[(s, 'u')], F[(s, 'v')]).max()) for s in ws), 1))
-    g = lambda s, p: F[(s, p)]; rows = []; gk = TER / 1000
+    g = lambda s, p: F[(s, p)]; rows = []; gk = TER / 1000; ob = [np.mean([o[k] for o in OBS['L']], 0) for k in range(3)] if OBS else None
     for a, s in zip(steps, steps[1:]):
         hr = s - a; t = b + pd.Timedelta(hours=(s + a) / 2)
         if b + pd.Timedelta(hours=s) <= NOW - pd.Timedelta(hours=1): continue
         r = np.clip(up(g(s, 'tp') - g(a, 'tp')), 0, None) * 1000 / hr; lc, mc, hc = [(up(g(s, p) + g(a, p)) / 2).clip(0, 1) for p in ('lcc', 'mcc', 'hcc')]; olr = -up(g(s, 'ttr') - g(a, 'ttr')) / (3600 * hr)
         top = np.where(hc > .35, np.interp(olr, [90, 130, 180, 240, 290], [16.5, 14.5, 12, 9.5, 8]), np.where(mc > .35, np.maximum(6, gk + 1.5), np.where(lc > .35, gk + 1.6, 0))); top = np.where((r > .5) & (top < gk + 3), np.maximum(top, gk + 3.5), top)
         d = np.clip(np.maximum.reduce([hc * np.interp(olr, [130, 250], [1, .35]), mc * .9, lc * .9]), 0, 1); d = np.where(top > 0, np.maximum(d, .15), 0)
-        q = frame(t, r, gaussian_filter(top, 1.2), d, np.zeros((47, 33, 2), 'i1')); q['hr'] = hr; rows.append(q)
+        r = ajusta(r); top = gaussian_filter(top, 1.2); w = float(np.interp((t - OBS['t']).total_seconds() / 3600, [1.5, 4.5, 7.5], [.9, .5, 0])) if ob else 0
+        if w > 0: r = w * gaussian_filter(ob[0], 1.5 + 1.5 * (w < .8)) + (1 - w) * r; top = w * ob[1] + (1 - w) * top; d = w * ob[2] + (1 - w) * d
+        q = frame(t, r, top, d, np.zeros((47, 33, 2), 'i1')); q['hr'] = hr; rows.append(q)
     E = list(range(first, last + 1, 24)); DAY = [1000 * (g(y, 'tp') - g(x, 'tp')) for x, y in zip(E, E[1:])]; pt = lambda A, lo, la: float(map_coordinates(A, [[(1 - la) / .1], [(lo + 82.4) / .1]], order=1)[0]); T = []
     for n, dp, lo, la in K['cities']:
         v = [max(0, pt(A, lo, la)) for A in DAY]; assert max(v) < 1500, 'valor imposible'; T.append([n, dp, [round(x, 1) for x in v], round(sum(v), 1)])
